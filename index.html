@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1.0">
+		<title>Atoms</title>
+	</head>
+	<body style="margin: 0px; background-color: #000;">
+		<canvas id="c" style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); image-rendering: pixelated; touch-action: none;"></canvas>
+		<script>
+			var c = document.getElementById("c");
+			var ctx = c.getContext("2d");
+			var BACKGROUND = "black";
+			var size = Math.min(innerWidth, innerHeight);
+			c.width = size;
+			c.height = size;
+			var camera = {
+				yaw: 0,
+				pitch: 0,
+				zoom: 1
+				};
+			var pointers = new Map();
+			var lastPinchDistance = 0;
+			var renderPending = false;
+			function requestRender() {
+				if(renderPending) return;
+				renderPending = true;
+				requestAnimationFrame(frame);
+				}
+			function point(p) {
+				ctx.fillStyle = p.c;
+				ctx.beginPath();
+				ctx.arc(p.screenX, p.screenY, p.screenSize / 2, 0, Math.PI * 2);
+				ctx.fill();
+				}
+			function projectParticle(p, atom, cy, sy, cp, sp) {
+				let dx = p.x - atom.x;
+				let dy = p.y - atom.y;
+				let dz = p.z - atom.z;
+				let x = dx * cy - dz * sy;
+				let z = dx * sy + dz * cy;
+				let y = dy * cp - z * sp;
+				z = dy * sp + z * cp;
+				let depth = atom.z + z;
+				if(depth <= 0.05) {
+					p.visible = false;
+					p.depth = -1;
+					return;
+					}
+				p.visible = true;
+				p.depth = depth;
+				let px = atom.x / atom.z + x * camera.zoom / depth;
+				let py = atom.y / atom.z + y * camera.zoom / depth;
+				p.screenX = (px + 1) / 2 * c.width;
+				p.screenY = (1 - py) / 2 * c.height;
+				p.screenSize = p.s * camera.zoom / depth;
+				}
+			function randomSphere(r) {
+				let a = Math.random() * Math.PI * 2;
+				let b = Math.acos(2 * Math.random() - 1);
+				let d = r * Math.cbrt(Math.random());
+				return {
+					x: d * Math.sin(b) * Math.cos(a),
+					y: d * Math.sin(b) * Math.sin(a),
+					z: d * Math.cos(b)
+					};
+				}
+			class Particle {
+				constructor(x, y, z, s, c, id, r) {
+					this.x = x;
+					this.y = y;
+					this.z = z;
+					this.s = s;
+					this.r = r;
+					this.c = c;
+					this.id = id;
+					this.visible = false;
+					this.depth = -1;
+					this.screenX = 0;
+					this.screenY = 0;
+					this.screenSize = 0;
+					}
+				}
+			function orbitalDensity(type, index, x, y, z) {
+				let x2 = x * x;
+				let y2 = y * y;
+				let z2 = z * z;
+				if(type == "s") return 1;
+				if(type == "p") {
+					return [x2, y2, z2][index];
+					}
+				if(type == "d") {
+					let shapes = [
+						4 * x2 * y2,
+						4 * y2 * z2,
+						4 * x2 * z2,
+						(x2 - y2) ** 2,
+						(3 * z2 - 1) ** 2 / 4
+						];
+					return shapes[index];
+					}
+				if(type == "f") {
+					let shapes = [
+						27 * x2 * y2 * z2,
+						4 * z2 * (x2 - y2) ** 2,
+						4 * x2 * (y2 - z2) ** 2,
+						4 * y2 * (z2 - x2) ** 2,
+						x2 * (5 * x2 - 3) ** 2 / 4,
+						y2 * (5 * y2 - 3) ** 2 / 4,
+						z2 * (5 * z2 - 3) ** 2 / 4
+						];
+					return shapes[index];
+					}
+				return 0;
+				}
+			const RADIAL_CACHE = new Map();
+			function associatedLaguerre(k, alpha, x) {
+				if(k == 0) return 1;
+				let l0 = 1;
+				let l1 = alpha + 1 - x;
+				if(k == 1) return l1;
+				for(let i = 2; i <= k; i++) {
+					let li = (
+						(2 * i - 1 + alpha - x) * l1 -
+						(i - 1 + alpha) * l0
+						) / i;
+					l0 = l1;
+					l1 = li;
+					}
+				return l1;
+				}
+			function radialProbability(n, l, rho) {
+				let k = n - l - 1;
+				let laguerre = associatedLaguerre(k, 2 * l + 1, rho);
+				return Math.pow(rho, 2 * l + 2) * Math.exp(-rho) * laguerre ** 2;
+				}
+			function getRadialDistribution(n, l) {
+				let key = n + "-" + l;
+				if(RADIAL_CACHE.has(key)) {
+					return RADIAL_CACHE.get(key);
+					}
+				let steps = 5000;
+				let maxRho = 12 * n + 30;
+				let step = maxRho / steps;
+				let cumulative = new Float64Array(steps + 1);
+				let previous = radialProbability(n, l, 0);
+				for(let i = 1; i <= steps; i++) {
+					let rho = i * step;
+					let current = radialProbability(n, l, rho);
+					cumulative[i] = cumulative[i - 1] + (previous + current) * step / 2;
+					previous = current;
+					}
+				let distribution = {
+					cumulative: cumulative,
+					total: cumulative[steps],
+					step: step,
+					steps: steps
+					};
+				RADIAL_CACHE.set(key, distribution);
+				return distribution;
+				}
+			function sampleRadial(distribution) {
+				let target = Math.random() * distribution.total;
+				let low = 0;
+				let high = distribution.steps;
+				while(low + 1 < high) {
+					let mid = (low + high) >> 1;
+					if(distribution.cumulative[mid] < target) {
+						low = mid;
+						}
+					else {
+						high = mid;
+						}
+					}
+				let a = distribution.cumulative[low];
+				let b = distribution.cumulative[high];
+				let fraction = b == a ? 0 : (target - a) / (b - a);
+				return (low + fraction) * distribution.step;
+				}
+			const CLOUD_POINTS_PER_ELECTRON = 60;
+			function createOrbitalCloud(atom, orbital, occupancy) {
+				let cloud = [];
+				let target = occupancy * CLOUD_POINTS_PER_ELECTRON;
+				let attempts = 0;
+				let angularMomentum = {
+					s: 0,
+					p: 1,
+					d: 2,
+					f: 3
+					}[orbital.type];
+				let n = orbital.n;
+				let l = angularMomentum;
+				let meanRho = 3 * n - l * (l + 1) / n;
+				let distribution = getRadialDistribution(n, l);
+				while(cloud.length < target && attempts < target * 500) {
+					attempts++;
+					let z = Math.random() * 2 - 1;
+					let angle = Math.random() * Math.PI * 2;
+					let r = Math.sqrt(1 - z * z);
+					let x = r * Math.cos(angle);
+					let y = r * Math.sin(angle);
+					let density = orbitalDensity(
+						orbital.type,
+						orbital.index,
+						x, y, z
+						);
+					if(Math.random() > density) continue;
+					let rho = sampleRadial(distribution);
+					let distance = rho * orbital.radius / meanRho;
+					cloud.push(new Particle(
+						atom.x + x * distance,
+						atom.y + y * distance,
+						atom.z + z * distance,
+						3,
+						"rgba(255, 220, 100, 0.20)",
+						atom.eid,
+						0
+						));
+					}
+				return cloud;
+				}
+			const SUBLEVEL_ORDER = [
+				[1, "s"],
+				[2, "s"], [2, "p"],
+				[3, "s"], [3, "p"],
+				[4, "s"], [3, "d"], [4, "p"],
+				[5, "s"], [4, "d"], [5, "p"],
+				[6, "s"], [4, "f"], [5, "d"], [6, "p"],
+				[7, "s"], [5, "f"], [6, "d"], [7, "p"]
+				];
+			const SUBLEVEL_CAPACITY = {
+				s: 2,
+				p: 6,
+				d: 10,
+				f: 14
+				};
+			const ORBITAL_COUNT = {
+				s: 1,
+				p: 3,
+				d: 5,
+				f: 7
+				};
+			class Atom {
+				constructor(x, y, z, pn, nn, en, s, r, orbitR, pc, nc, ec, pid, nid, eid, aid) {
+					this.x = x;
+					this.y = y;
+					this.z = z;
+					this.pn = pn;
+					this.nn = nn;
+					this.en = en;
+					this.s = s;
+					this.r = r;
+					this.orbitR = orbitR;
+					this.pc = pc;
+					this.nc = nc;
+					this.ec = ec;
+					this.pid = pid;
+					this.nid = nid;
+					this.eid = eid;
+					this.aid = aid;
+					this.p = [];
+					this.n = [];
+					this.clouds = [];
+					this.sublevels = [];
+					let total = pn + nn;
+					let spawnR = r * Math.max(3, Math.cbrt(total) * 3);
+					for(let i = 0; i < this.pn; i++) {
+						let pos = randomSphere(spawnR);
+						this.p[i] = new Particle(x + pos.x, y + pos.y, z + pos.z, s, pc, pid, r);
+						}
+					for(let i = 0; i < this.nn; i++) {
+						let pos = randomSphere(spawnR);
+						this.n[i] = new Particle(x + pos.x, y + pos.y, z + pos.z, s, nc, nid, r);
+						}
+					let remaining = this.en;
+					for(let [n, type] of SUBLEVEL_ORDER) {
+						if(remaining <= 0) break;
+						let capacity = SUBLEVEL_CAPACITY[type];
+						let count = Math.min(remaining, capacity);
+						let orbitalCount = ORBITAL_COUNT[type];
+						let radius = this.orbitR * (0.6 + 0.4 * (n - 1));
+						let sublevel = {
+							n: n,
+							type: type,
+							count: count,
+							orbitals: []
+							};
+						for(let i = 0; i < orbitalCount; i++) {
+							let occupancy = Math.floor(count / orbitalCount) + (i < count % orbitalCount ? 1 : 0);
+							if(occupancy == 0) continue;
+							let orbital = {
+								n: n,
+								type: type,
+								index: i,
+								radius: radius,
+								occupancy: occupancy
+								};
+							sublevel.orbitals.push(orbital);
+							this.clouds.push(...createOrbitalCloud(this, orbital, occupancy));
+							}
+						this.sublevels.push(sublevel);
+						remaining -= count;
+						}
+					this.configuration = this.sublevels.map(s => `${s.n}${s.type}${s.count}`).join(" ");
+					this.settleNucleus();
+					this.particles = this.p.concat(this.n, this.clouds);
+					}
+				settleNucleus() {
+					let particles = this.p.concat(this.n);
+					for(let k = 0; k < 500; k++) {
+						for(let p of particles) {
+							p.x = this.x + (p.x - this.x) * 0.995;
+							p.y = this.y + (p.y - this.y) * 0.995;
+							p.z = this.z + (p.z - this.z) * 0.995;
+							}
+						for(let i = 0; i < particles.length; i++) {
+							let p = particles[i];
+							for(let j = i + 1; j < particles.length; j++) {
+								let pp = particles[j];
+								let dx = pp.x - p.x;
+								let dy = pp.y - p.y;
+								let dz = pp.z - p.z;
+								let d = Math.hypot(dx, dy, dz);
+								let minDist = (p.r + pp.r) * 1.02;
+								if(d < minDist) {
+									if(d < 0.000001) {
+										dx = Math.random() - 0.5;
+										dy = Math.random() - 0.5;
+										dz = Math.random() - 0.5;
+										d = Math.hypot(dx, dy, dz);
+										}
+									dx /= d;
+									dy /= d;
+									dz /= d;
+									let overlap = (minDist - d) / 2;
+									p.x -= dx * overlap;
+									p.y -= dy * overlap;
+									p.z -= dz * overlap;
+									pp.x += dx * overlap;
+									pp.y += dy * overlap;
+									pp.z += dz * overlap;
+									}
+								}
+							}
+						}
+					}
+				}
+			var ELEMENTS = [
+				["Hydrogen", 1, 0, 1],
+				["Helium", 2, 2, 2],
+				["Lithium", 3, 4, 3],
+				["Beryllium", 4, 5, 4],
+				["Boron", 5, 6, 5],
+				["Carbon", 6, 6, 6],
+				["Nitrogen", 7, 7, 7],
+				["Oxygen", 8, 8, 8],
+				["Fluorine", 9, 10, 9],
+				["Neon", 10, 10, 10],
+				["Sodium", 11, 12, 11],
+				["Magnesium", 12, 12, 12],
+				["Aluminum", 13, 14, 13],
+				["Silicon", 14, 14, 14],
+				["Phosphorus", 15, 16, 15],
+				["Sulfur", 16, 16, 16],
+				["Chlorine", 17, 18, 17],
+				["Argon", 18, 22, 18],
+				["Potassium", 19, 20, 19],
+				["Calcium", 20, 20, 20],
+				["Scandium", 21, 24, 21],
+				["Titanium", 22, 26, 22],
+				["Vanadium", 23, 28, 23],
+				["Chromium", 24, 28, 24],
+				["Manganese", 25, 30, 25],
+				["Iron", 26, 30, 26],
+				["Cobalt", 27, 32, 27],
+				["Nickel", 28, 31, 28],
+				["Copper", 29, 35, 29],
+				["Zinc", 30, 35, 30],
+				["Gallium", 31, 39, 31],
+				["Germanium", 32, 41, 32],
+				["Arsenic", 33, 42, 33],
+				["Selenium", 34, 45, 34],
+				["Bromine", 35, 45, 35],
+				["Krypton", 36, 48, 36],
+				["Rubidium", 37, 48, 37],
+				["Strontium", 38, 50, 38],
+				["Yttrium", 39, 50, 39],
+				["Zirconium", 40, 51, 40],
+				["Niobium", 41, 52, 41],
+				["Molybdenum", 42, 54, 42],
+				["Technetium", 43, 54, 43],
+				["Ruthenium", 44, 57, 44],
+				["Rhodium", 45, 58, 45],
+				["Palladium", 46, 60, 46],
+				["Silver", 47, 61, 47],
+				["Cadmium", 48, 64, 48],
+				["Indium", 49, 66, 49],
+				["Tin", 50, 69, 50],
+				["Antimony", 51, 71, 51],
+				["Tellurium", 52, 76, 52],
+				["Iodine", 53, 74, 53],
+				["Xenon", 54, 77, 54],
+				["Cesium", 55, 78, 55],
+				["Barium", 56, 81, 56],
+				["Lanthanum", 57, 82, 57],
+				["Cerium", 58, 82, 58],
+				["Praseodymium", 59, 82, 59],
+				["Neodymium", 60, 84, 60],
+				["Promethium", 61, 84, 61],
+				["Samarium", 62, 88, 62],
+				["Europium", 63, 89, 63],
+				["Gadolinium", 64, 93, 64],
+				["Terbium", 65, 94, 65],
+				["Dysprosium", 66, 97, 66],
+				["Holmium", 67, 98, 67],
+				["Erbium", 68, 99, 68],
+				["Thulium", 69, 100, 69],
+				["Ytterbium", 70, 103, 70],
+				["Lutetium", 71, 104, 71],
+				["Hafnium", 72, 106, 72],
+				["Tantalum", 73, 108, 73],
+				["Tungsten", 74, 110, 74],
+				["Rhenium", 75, 111, 75],
+				["Osmium", 76, 114, 76],
+				["Iridium", 77, 115, 77],
+				["Platinum", 78, 117, 78],
+				["Gold", 79, 118, 79],
+				["Mercury", 80, 121, 80],
+				["Thallium", 81, 123, 81],
+				["Lead", 82, 125, 82],
+				["Bismuth", 83, 126, 83],
+				["Polonium", 84, 125, 84],
+				["Astatine", 85, 125, 85],
+				["Radon", 86, 136, 86],
+				["Francium", 87, 136, 87],
+				["Radium", 88, 138, 88],
+				["Actinium", 89, 138, 89],
+				["Thorium", 90, 142, 90],
+				["Protactinium", 91, 140, 91],
+				["Uranium", 92, 146, 92],
+				["Neptunium", 93, 144, 93],
+				["Plutonium", 94, 150, 94],
+				["Americium", 95, 148, 95],
+				["Curium", 96, 151, 96],
+				["Berkelium", 97, 150, 97],
+				["Californium", 98, 153, 98],
+				["Einsteinium", 99, 153, 99],
+				["Fermium", 100, 157, 100],
+				["Mendelevium", 101, 157, 101],
+				["Nobelium", 102, 157, 102],
+				["Lawrencium", 103, 159, 103],
+				["Rutherfordium", 104, 163, 104],
+				["Dubnium", 105, 165, 105],
+				["Seaborgium", 106, 163, 106],
+				["Bohrium", 107, 163, 107],
+				["Hassium", 108, 162, 108],
+				["Meitnerium", 109, 169, 109],
+				["Darmstadtium", 110, 171, 110],
+				["Roentgenium", 111, 170, 111],
+				["Copernicium", 112, 173, 112],
+				["Nihonium", 113, 173, 113],
+				["Flerovium", 114, 175, 114],
+				["Moscovium", 115, 174, 115],
+				["Livermorium", 116, 177, 116],
+				["Tennessine", 117, 176, 117],
+				["Oganesson", 118, 176, 118]
+				];
+			function getAtom(ATOM) {
+				let atom = new Atom(
+					0, 0, 1,
+					ATOM[1], ATOM[2], ATOM[3],
+					10, 0.012, 0.4,
+					"#F88", "#88F", "#FF8",
+					1, 2, 3, 1
+					);
+				atom.name = ATOM[0];
+				return atom;
+				}
+			var atom = getAtom(ELEMENTS[7]);
+			function compareDepth(a, b) {
+				return b.depth - a.depth;
+				}
+			function frame() {
+				renderPending = false;
+				ctx.fillStyle = BACKGROUND;
+				ctx.fillRect(0, 0, c.width, c.height);
+				let particles = atom.particles;
+				let cy = Math.cos(camera.yaw);
+				let sy = Math.sin(camera.yaw);
+				let cp = Math.cos(camera.pitch);
+				let sp = Math.sin(camera.pitch);
+				for(let i = 0; i < particles.length; i++) {
+					projectParticle(particles[i], atom, cy, sy, cp, sp);
+					}
+				particles.sort(compareDepth);
+				for(let i = 0; i < particles.length; i++) {
+					let p = particles[i];
+					if(!p.visible) continue;
+					if(p.screenX < 0 || p.screenX > c.width ||
+						p.screenY < 0 || p.screenY > c.height) continue;
+					point(p);
+					}
+				}
+			function selectElement(index) {
+				if(!Number.isInteger(index) || index < 0 || index >= ELEMENTS.length) return;
+				atom = getAtom(ELEMENTS[index]);
+				camera.yaw = 0;
+				camera.pitch = 0;
+				camera.zoom = 1;
+				requestRender();
+				}
+			function resizeCanvas() {
+				let newSize = Math.min(innerWidth, innerHeight);
+				if(c.width == newSize && c.height == newSize) return;
+				c.width = newSize;
+				c.height = newSize;
+				requestRender();
+				}
+			function pointerDistance(a, b) {
+				return Math.hypot(
+					b.x - a.x,
+					b.y - a.y
+					);
+				}
+			c.addEventListener("pointerdown", function(e) {
+				e.preventDefault();
+				c.setPointerCapture(e.pointerId);
+				pointers.set(e.pointerId, {
+					x: e.clientX,
+					y: e.clientY
+					});
+				if(pointers.size == 2) {
+					let points = Array.from(pointers.values());
+					lastPinchDistance = pointerDistance(points[0], points[1]);
+					}
+				});
+			c.addEventListener("pointermove", function(e) {
+				if(!pointers.has(e.pointerId)) return;
+				let previous = pointers.get(e.pointerId);
+				let dx = e.clientX - previous.x;
+				let dy = e.clientY - previous.y;
+				pointers.set(e.pointerId, {
+					x: e.clientX,
+					y: e.clientY
+					});
+				if(pointers.size == 1) {
+					camera.yaw += dx * 0.008;
+					camera.pitch -= dy * 0.008;
+					camera.pitch = Math.max(
+						-Math.PI / 2,
+						Math.min(Math.PI / 2, camera.pitch)
+						);
+					}
+				else if(pointers.size == 2) {
+					let points = Array.from(pointers.values());
+					let distance = pointerDistance(points[0], points[1]);
+					if(lastPinchDistance > 0) {
+						camera.zoom *= distance / lastPinchDistance;
+						camera.zoom = Math.max(0.3, Math.min(4, camera.zoom));
+						}
+					lastPinchDistance = distance;
+					}
+				requestRender();
+				});
+			function endPointer(e) {
+				pointers.delete(e.pointerId);
+				if(pointers.size < 2) {
+					lastPinchDistance = 0;
+					}
+				}
+			c.addEventListener("pointerup", endPointer);
+			c.addEventListener("pointercancel", endPointer);
+			c.addEventListener("wheel", function(e) {
+				e.preventDefault();
+				camera.zoom *= e.deltaY < 0 ? 1.1 : 0.9;
+				camera.zoom = Math.max(0.3, Math.min(4, camera.zoom));
+				requestRender();
+				}, {passive: false});
+			window.addEventListener("resize", resizeCanvas);
+			requestRender();
+		</script>
+	</body>
+</html>
